@@ -21,48 +21,78 @@ public sealed class ModbusReader(IOptions<CollectorSettings> options)
         var values = new Dictionary<int, ushort>();
         var errors = new List<string>();
 
-        foreach (var (start, count) in Blocks)
+        TcpClient? client = null;
+        async Task<Dictionary<int, ushort>> ReadWithRetry(int address, int count)
         {
-            try
+            for (int attempt = 0; ; attempt++)
             {
-                var read = await ReadAsync(start, count, token);
-                foreach (var pair in read) values[pair.Key] = pair.Value;
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception groupError)
-            {
-                if (count == 1)
+                try
                 {
-                    errors.Add($"{start}: {groupError.Message}");
+                    client ??= new TcpClient { NoDelay = true };
+                    return await ReadAsync(client, address, count, token);
                 }
-                else
+                catch (Exception ex) when (!token.IsCancellationRequested)
                 {
-                    // A controller may reject a group but accept individual words.
-                    for (var i = 0; i < count; i++)
+                    client?.Dispose();
+                    client = null;
+                    if (attempt >= 1)
                     {
-                        var address = start + i;
-                        try
+                        if (ex is OperationCanceledException)
+                            throw new TimeoutException($"Modbus timeout at {address} (count {count}).", ex);
+                        throw;
+                    }
+                }
+                finally
+                {
+                    await Task.Delay(Math.Max(100, _settings.InterRequestDelayMilliseconds), token);
+                }
+            }
+        }
+
+        try
+        {
+            foreach (var (start, count) in Blocks)
+            {
+                try
+                {
+                    var read = await ReadWithRetry(start, count);
+                    foreach (var pair in read) values[pair.Key] = pair.Value;
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception groupError)
+                {
+                    if (count == 1)
+                    {
+                        errors.Add($"{start}: {groupError.Message}");
+                    }
+                    else
+                    {
+                        // A controller may reject a group but accept individual words.
+                        for (var i = 0; i < count; i++)
                         {
-                            var read = await ReadAsync(address, 1, token);
-                            values[address] = read[address];
-                        }
-                        catch (OperationCanceledException) when (token.IsCancellationRequested)
-                        {
-                            throw;
-                        }
-                        catch (Exception ex)
-                        {
-                            errors.Add($"{address}: {ex.Message}");
+                            var address = start + i;
+                            try
+                            {
+                                var read = await ReadWithRetry(address, 1);
+                                values[address] = read[address];
+                            }
+                            catch (OperationCanceledException) when (token.IsCancellationRequested)
+                            {
+                                throw;
+                            }
+                            catch (Exception ex)
+                            {
+                                errors.Add($"{address}: {ex.Message}");
+                            }
                         }
                     }
                 }
             }
-            if (_settings.InterRequestDelayMilliseconds > 0)
-                await Task.Delay(_settings.InterRequestDelayMilliseconds, token);
         }
+        finally { client?.Dispose(); }
 
         return new PollingSample(
             DateTimeOffset.UtcNow,
@@ -71,7 +101,7 @@ public sealed class ModbusReader(IOptions<CollectorSettings> options)
     }
 
     private async Task<Dictionary<int, ushort>> ReadAsync(
-        int address, int count, CancellationToken token)
+        TcpClient client, int address, int count, CancellationToken token)
     {
         if (address is < 0 or > 65535 || count is < 1 or > 125)
             throw new ArgumentOutOfRangeException(nameof(address));
@@ -80,9 +110,9 @@ public sealed class ModbusReader(IOptions<CollectorSettings> options)
         timeout.CancelAfter(TimeSpan.FromSeconds(
             Math.Clamp(_settings.ModbusTimeoutSeconds, 1, 30)));
 
-        using var client = new TcpClient();
-        await client.ConnectAsync(_settings.Host, _settings.Port, timeout.Token);
-        using var stream = client.GetStream();
+        if (!client.Connected)
+            await client.ConnectAsync(_settings.Host, _settings.Port, timeout.Token);
+        var stream = client.GetStream();
 
         ushort transaction = unchecked((ushort)Interlocked.Increment(ref _transactionId));
         byte[] request =
@@ -101,7 +131,7 @@ public sealed class ModbusReader(IOptions<CollectorSettings> options)
         var responseTransaction = (header[0] << 8) | header[1];
         var length = (header[4] << 8) | header[5];
         if (responseTransaction != transaction || header[2] != 0 || header[3] != 0
-            || length is < 3 or > 253)
+            || length is < 3 or > 254)
             throw new IOException("Invalid Modbus TCP MBAP response.");
 
         var pdu = new byte[length];

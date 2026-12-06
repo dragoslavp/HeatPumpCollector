@@ -90,8 +90,12 @@ public sealed class CollectorWorker(
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             }
             else
+            {
                 logger.LogWarning("Polling cycle exceeded the {Interval}s target",
                     _settings.IntervalSeconds);
+                try { await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken); }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+            }
         }
     }
 }
